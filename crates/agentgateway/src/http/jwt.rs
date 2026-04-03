@@ -32,9 +32,6 @@ pub enum TokenError {
 	#[error("no bearer token found")]
 	Missing,
 
-	#[error("the token header does not specify a `kid`")]
-	MissingKeyId,
-
 	#[error("token uses the unknown key {0:?}")]
 	UnknownKeyId(String),
 }
@@ -45,8 +42,6 @@ pub enum JwkError {
 	JwkLoadError(anyhow::Error),
 	#[error("failed to parse JWKS: {0}")]
 	JwksParseError(#[from] serde_json::Error),
-	#[error("the key is missing the `kid` attribute")]
-	MissingKeyId,
 	#[error("could not construct a decoding key for {key_id:?}: {error:?}")]
 	DecodingError {
 		key_id: String,
@@ -265,8 +260,14 @@ impl Provider {
 			_ => None,
 		};
 
-		for jwk in jwks.keys {
-			let kid = jwk.common.key_id.ok_or(JwkError::MissingKeyId)?;
+		for (idx, jwk) in jwks.keys.into_iter().enumerate() {
+			// Use the key's kid if present, otherwise generate a synthetic one.
+			// Many JWT issuers (e.g., viasat.io) use a single signing key and
+			// do not include a kid in either the JWKS or the token header.
+			let kid = jwk
+				.common
+				.key_id
+				.unwrap_or_else(|| format!("__no_kid_{idx}"));
 
 			let decoding_key =
 				match &jwk.algorithm {
@@ -432,29 +433,53 @@ impl Jwt {
 
 			TokenError::InvalidHeader(error)
 		})?;
-		let kid = header.kid.as_ref().ok_or_else(|| {
-			debug!(?header, "Header is missing the `kid` attribute.");
+		// If the token header has a kid, look up that specific key.
+		// If it does not, try all keys across all providers (supports issuers
+		// that use a single signing key without kid, e.g., viasat.io).
+		let decoded_token = if let Some(kid) = header.kid.as_ref() {
+			let key = self
+				.providers
+				.iter()
+				.find_map(|provider| provider.keys.get(kid))
+				.ok_or_else(|| {
+					debug!(%kid, "Token refers to an unknown key.");
+					TokenError::UnknownKeyId(kid.to_owned())
+				})?;
 
-			TokenError::MissingKeyId
-		})?;
-
-		// Search for the key across all providers
-		let key = self
-			.providers
-			.iter()
-			.find_map(|provider| provider.keys.get(kid))
-			.ok_or_else(|| {
-				debug!(%kid, "Token refers to an unknown key.");
-
-				TokenError::UnknownKeyId(kid.to_owned())
-			})?;
-
-		let decoded_token = decode::<Map<String, Value>>(token, &key.decoding, &key.validation)
-			.map_err(|error| {
+			decode::<Map<String, Value>>(token, &key.decoding, &key.validation).map_err(|error| {
 				debug!(?error, "Token is malformed or does not pass validation.");
-
 				TokenError::Invalid(error)
-			})?;
+			})?
+		} else {
+			debug!(?header, "Token header has no `kid`, trying all provider keys.");
+
+			let mut last_error = None;
+			let mut result = None;
+			for provider in &self.providers {
+				for key in provider.keys.values() {
+					match decode::<Map<String, Value>>(token, &key.decoding, &key.validation) {
+						Ok(decoded) => {
+							result = Some(decoded);
+							break;
+						}
+						Err(err) => {
+							last_error = Some(err);
+						}
+					}
+				}
+				if result.is_some() {
+					break;
+				}
+			}
+
+			result.ok_or_else(|| {
+				let error = last_error.unwrap_or_else(|| {
+					jsonwebtoken::errors::Error::from(jsonwebtoken::errors::ErrorKind::InvalidToken)
+				});
+				debug!(?error, "No key validated the token without kid.");
+				TokenError::Invalid(error)
+			})?
+		};
 
 		let claims = Claims {
 			inner: decoded_token.claims,

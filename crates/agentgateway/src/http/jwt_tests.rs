@@ -161,6 +161,34 @@ pub fn test_azure_jwks() {
 	);
 }
 
+// JWKS without kid: should generate synthetic kid and load successfully
+#[test]
+pub fn test_jwks_without_kid() {
+	let jwks_no_kid = json!({
+		"keys": [{
+			"kty": "RSA",
+			"use": "sig",
+			"alg": "RS512",
+			"n": "ruYyUq1ElSb8QCCt0XWWRSFpUq0JkyfEvvlCa4fPDi0GZbSGgJg3qYa0co2RsBIYHczXkc71kHVpktySAgYK1KMK264e-s7Vymeq-ypHEDpRsaWric_kKEIvKZzRsyUBUWf0CUhtuUvAbDTuaFnQ4g5lfoa7u3vtsv1za5Gmn6DUPirrL_-xqijP9IsHGUKaTmB4M_qnAu6vUHCpXZnN0YTJDoK7XrVJFaKj8RrTdJB89GFJeTFHA2OX472ToyLdCDn5UatYwmht62nXGlH7_G1kW1YMpeSSwzpnMEzUUk7A8UXrvFTHXEpfXhsv0LA59dm9Hi1mIXaOe1w-icA_rQ",
+			"e": "AQAB"
+		}]
+	});
+	let jwks = serde_json::from_value(jwks_no_kid).unwrap();
+	let p = Provider::from_jwks(
+		jwks,
+		"viasat.io".to_string(),
+		Some(vec!["test-aud".to_string()]),
+		JWTValidationOptions::default(),
+	)
+	.unwrap();
+	// Should have 1 key with a synthetic kid
+	assert_eq!(p.keys.len(), 1);
+	assert!(
+		p.keys.keys().next().unwrap().starts_with("__no_kid_"),
+		"synthetic kid should start with __no_kid_"
+	);
+}
+
 #[test]
 pub fn test_basic_jwks() {
 	let azure_ad = json!({
@@ -311,10 +339,12 @@ pub fn test_jwt_rejections_table() {
 		}
 	}
 
-	// MissingKeyId: token header without kid
+	// Token without kid: should try all keys via fallback (not reject outright).
+	// Since the test provider has signature validation disabled, the fallback
+	// should find the key and successfully validate the token.
 	let token_no_kid = build_unsigned_token_without_kid(issuer, allowed_aud, now + 600);
 	let res = jwt.validate_claims(&token_no_kid);
-	assert!(matches!(res, Err(TokenError::MissingKeyId)));
+	assert!(res.is_ok(), "token without kid should validate via try-all-keys fallback, got: {res:?}");
 
 	// UnknownKeyId: kid not found among providers
 	let token_unknown_kid = build_unsigned_token("non-existent-kid", issuer, allowed_aud, now + 600);
